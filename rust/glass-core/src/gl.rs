@@ -36,8 +36,10 @@ unsafe extern "C" {
     pub fn glBindTexture(target:u32,name:u32);
     pub fn glActiveTexture(unit:u32);
     pub fn glTexParameteri(target:u32,param:u32,value:i32);
+    pub fn glPixelStorei(pname:u32,param:i32);
     pub fn glTexImage2D(target:u32,level:i32,internal:i32,width:i32,height:i32,border:i32,format:u32,kind:u32,pixels:*const c_void);
     pub fn glTexSubImage2D(target:u32,level:i32,x:i32,y:i32,width:i32,height:i32,format:u32,kind:u32,pixels:*const c_void);
+    pub fn glCopyImageSubData(src_name:u32,src_target:u32,src_level:i32,src_x:i32,src_y:i32,src_z:i32,dst_name:u32,dst_target:u32,dst_level:i32,dst_x:i32,dst_y:i32,dst_z:i32,src_width:i32,src_height:i32,src_depth:i32);
     pub fn glDeleteTextures(count:i32,names:*const u32);
     pub fn glGenFramebuffers(count:i32,names:*mut u32);
     pub fn glBindFramebuffer(target:u32,name:u32);

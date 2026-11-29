@@ -1,4 +1,6 @@
 //! SDR backdrop appearance for supplied raster footprints and the 26A434 V2 profile.
+use std::{collections::BTreeMap, sync::Arc};
+
 use super::{
     pack::binary16_bits,
     recipe::{PreparedSdrMaterial, RecipeRole, SdrRecipe},
@@ -13,6 +15,9 @@ use crate::{
 const ADAPTIVE: u64 = 0x400;
 const DISABLE_ADAPTIVE: u64 = 0x80;
 const PRESERVE_LUMINANCE: u64 = 0x10000;
+
+/// Default bounded capacity for [`BackdropTable`] (`BackdropAppearance.capacity = 16`).
+pub const DEFAULT_BACKDROP_CAPACITY: usize = 16;
 
 #[derive(Clone, Copy)]
 pub struct Hysteresis {
@@ -65,7 +70,7 @@ pub struct Selection {
 }
 
 /// One state per glass surface. Drop the state when the surface is removed.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackdropState {
     luminance: Option<f32>,
     adapted: Option<Appearance>,
@@ -192,4 +197,116 @@ pub fn measure(frame: &Frame, rect: PixelRect) -> Result<Option<f32>> {
     let value = ((g.mul_add(0.7152, r * 0.2126) + b * 0.0722) / alpha) as f32;
     let quantized = (value * 64.0).round() / 64.0;
     Ok((quantized >= 0.0).then_some(quantized))
+}
+
+/// Bounded per-surface [`BackdropState`] table (`BackdropAppearance`, `DEFAULT_BACKDROP_CAPACITY = 16`).
+///
+/// Enforces a hard capacity limit without silently evicting active surfaces: callers explicitly
+/// call [`BackdropTable::remove`] when a surface leaves the scene or [`BackdropTable::clear`]
+/// on a scene switch. Backed by `Arc<BTreeMap<K, BackdropState>>` for `O(1)` Copy-on-Write
+/// snapshots and atomic rollback when measurement or recipe construction fails.
+#[derive(Clone, Debug)]
+pub struct BackdropTable<K: Ord + Clone = u64> {
+    states: Arc<BTreeMap<K, BackdropState>>,
+    capacity: usize,
+}
+
+impl<K: Ord + Clone> Default for BackdropTable<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Ord + Clone> BackdropTable<K> {
+    pub fn new() -> Self {
+        Self {
+            states: Arc::new(BTreeMap::new()),
+            capacity: DEFAULT_BACKDROP_CAPACITY,
+        }
+    }
+
+    pub fn with_capacity(capacity: usize) -> Result<Self> {
+        if capacity == 0 {
+            return Err("positive backdrop surface capacity required".into());
+        }
+        Ok(Self {
+            states: Arc::new(BTreeMap::new()),
+            capacity,
+        })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    pub fn contains(&self, key: &K) -> bool {
+        self.states.contains_key(key)
+    }
+
+    pub fn get(&self, key: &K) -> Option<&BackdropState> {
+        self.states.get(key)
+    }
+
+    /// Scene switch: drop all stored hysteresis states.
+    pub fn clear(&mut self) {
+        if !self.states.is_empty() {
+            Arc::make_mut(&mut self.states).clear();
+        }
+    }
+
+    /// Explicitly retire a surface's hysteresis state when removed from the scene.
+    pub fn remove(&mut self, key: &K) -> bool {
+        if !self.states.contains_key(key) {
+            return false;
+        }
+        Arc::make_mut(&mut self.states).remove(key).is_some()
+    }
+
+    /// Update a surface's [`BackdropState`] without silently evicting active surfaces.
+    /// Any error leaves the table untouched (zero COW copy when shared).
+    pub fn update(
+        &mut self,
+        key: K,
+        recipe: &SdrRecipe,
+        profile: Profile,
+        surface_size: u8,
+        source: &Frame,
+        observation: Option<PixelRect>,
+    ) -> Result<Selection> {
+        if !self.states.contains_key(&key) && self.states.len() >= self.capacity {
+            return Err("remove a surface before exceeding backdrop appearance capacity".into());
+        }
+        let mut next = self.states.get(&key).copied().unwrap_or_default();
+        let selection = next.update(recipe, profile, surface_size, source, observation)?;
+        Arc::make_mut(&mut self.states).insert(key, next);
+        Ok(selection)
+    }
+
+    /// Measure, update hysteresis state, and build the adapted [`PreparedSdrMaterial`] for `key`.
+    /// Any error leaves the previous state and table untouched.
+    pub fn prepare(
+        &mut self,
+        key: K,
+        recipe: SdrRecipe,
+        profile: Profile,
+        surface_size: u8,
+        source: &Frame,
+        observation: Option<PixelRect>,
+    ) -> Result<(Selection, PreparedSdrMaterial)> {
+        if !self.states.contains_key(&key) && self.states.len() >= self.capacity {
+            return Err("remove a surface before exceeding backdrop appearance capacity".into());
+        }
+        let mut next = self.states.get(&key).copied().unwrap_or_default();
+        let result = next.prepare(recipe, profile, surface_size, source, observation)?;
+        Arc::make_mut(&mut self.states).insert(key, next);
+        Ok(result)
+    }
 }

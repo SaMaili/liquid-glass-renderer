@@ -91,8 +91,9 @@ Build custom scenes with `SceneRenderer`, `Element`, and `Material`. The Python 
 - [x] Rust SDR material recipes for Clear, Regular, Dock, Popover, and AppIcons with diffusion and tint
 - [x] `26B123` `SiriEffect` GLSL port (`shaders/siri-effect.frag`: 4× RGSS MSAA chromatic wave + 6-pair fluid metaball dots)
 - [x] Rust interaction effects for hover, press, and localized glow
-- [x] Rust partial backdrop updates and GPU resource reuse
-- [x] Automatic material and shape matching (`matching::GlassContainer`: cross-ID `match_id` spring morphing, automatic `sdfUnion` grouping, and backdrop luminance adaptation)
+- [x] Rust partial backdrop updates and QuartzCore-style GPU surface management (`surface::SurfacePool`: `64 px` / power-of-two / page-row capacity alignment, `<= 25%` waste Best-Fit LIFO pooling, `4`/`40`-frame TTL `Volatile` + eviction sweeps, GPU-resident sub-region SDF/blur ROI scissoring, and `RGBA16F` `'RGhA'` half-float mode)
+- [x] Native `GlassContainerCache` CPU state lifecycle (`cache::SeedValues`, `cache::ResolvedIDs`, `cache::AnimationRuntime`, `cache::CacheArena`, and `material::adaptive::BackdropTable`: `0xffff_ffff` `UInt32` generation sentinels, selected-key refresh & alias migration, `256`-entry bounds without silent active eviction, and `Arc`-COW transactional `fork`/`commit` rollback)
+- [x] Automatic material and shape matching (`matching::GlassContainer`: cross-ID `match_id` spring morphing, automatic `sdfUnion` grouping, backdrop luminance adaptation, and zero-draw `FrameCache` idle short-circuiting)
 - [ ] Full visual parity with Apple's native output across graphics drivers
 
 The repository includes runnable renderers and synthetic examples.

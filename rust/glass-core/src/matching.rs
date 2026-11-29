@@ -31,7 +31,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     Renderer, Result,
-    frame::Frame,
+    cache::{CacheArena, CacheArenaStats, CacheFork, ResolvedPhase},
+    frame::{Frame, FrameCache, FrameStage},
     interaction::Spring,
     material::{
         BackgroundStyle, linear_fill_matrix,
@@ -179,7 +180,7 @@ pub struct ResolvedGroup {
 }
 
 /// Delayed `Spring` track matching `NativeGlassScalarTrack` (`FluidSpring.delayed`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct DelayedTrack {
     spring: Spring,
     value: f64,
@@ -247,7 +248,9 @@ impl DelayedTrack {
     }
 }
 
-/// `26A434` `ScalePulse` + `TranslationKick` state (`scale_pulse` 184B + `translation_kick` 88B).
+/// `26A434` `ItemState` `ScalePulse` + `TranslationKick` state (`scale_pulse` 184B + `translation_kick` 88B),
+/// stored in `GlassContainerCache.itemStates` (`SeedValues<ViewIdentity, ItemState>` at `Cache + 0x110`).
+#[derive(Clone, Copy, Debug)]
 struct EffectLeaves {
     anchor: [f64; 2],
     pulse_gain: f64,
@@ -329,8 +332,10 @@ impl EffectLeaves {
     }
 }
 
+#[derive(Clone, Debug)]
 struct LiveEntry {
     id: u64,
+    item_key: u32,
     match_id: Option<u64>,
     matched_partner_id: Option<u64>,
     group_id: u64,
@@ -344,6 +349,7 @@ struct LiveEntry {
     smoothness: f32,
     spring: [f64; 2],
     departing: bool,
+    animating: bool,
     matched_bud: bool,
     appearance_anchor: [f64; 2],
     fade_after: f64,
@@ -382,20 +388,19 @@ struct LiveEntry {
 
     last_advance_time: f64,
     backdrop_initialized: bool,
-    effects: EffectLeaves,
     backdrop: BackdropState,
 }
 
 impl LiveEntry {
     fn spawn(
         entry: &GlassEntry,
+        item_key: u32,
         order_index: usize,
         time: f64,
         materialize: bool,
         spatial_match: Option<(GeometryMatch, Rectangle)>,
     ) -> Result<Self> {
         let tint = entry.tint.unwrap_or([0.0; 4]).map(f64::from);
-        let effects = EffectLeaves::new(time)?;
 
         // When matched via `sourceElement`, start tucked inside the partner's facing rim
         // at full glass opacity so the droplet physically bulges out of the partner's body,
@@ -422,6 +427,7 @@ impl LiveEntry {
 
         Ok(Self {
             id: entry.id,
+            item_key,
             match_id: entry.match_id,
             matched_partner_id,
             group_id: entry.group_id,
@@ -435,6 +441,7 @@ impl LiveEntry {
             smoothness: entry.smoothness,
             spring: entry.spring,
             departing: false,
+            animating: materialize || spatial_match.is_some(),
             matched_bud,
             appearance_anchor: anchor,
             fade_after: time,
@@ -479,9 +486,22 @@ impl LiveEntry {
             cur_tint: tint,
             last_advance_time: time,
             backdrop_initialized: !entry.adaptive,
-            effects,
             backdrop: BackdropState::default(),
         })
+    }
+
+    fn has_target_delta(&self) -> bool {
+        let eps = 1.0e-5;
+        (self.target_origin[0] - self.cur_origin[0]).abs() > eps
+            || (self.target_origin[1] - self.cur_origin[1]).abs() > eps
+            || (self.target_size[0] - self.cur_size[0]).abs() > eps
+            || (self.target_size[1] - self.cur_size[1]).abs() > eps
+            || (0..4).any(|i| (self.target_radii[i] - self.cur_radii[i]).abs() > eps)
+            || (self.target_diffusion - self.cur_diffusion).abs() > eps
+            || (self.target_opacity - self.cur_opacity).abs() > eps
+            || (self.target_scale_progress - self.cur_scale_progress).abs() > eps
+            || (self.target_dark_mix - self.cur_dark_mix).abs() > eps
+            || (0..4).any(|i| (self.target_tint[i] - self.cur_tint[i]).abs() > eps)
     }
 
     fn retarget(&mut self, entry: &GlassEntry, order_index: usize) {
@@ -543,7 +563,7 @@ impl LiveEntry {
         Ok(())
     }
 
-    fn advance(&mut self, time: f64) -> Result<bool> {
+    fn advance(&mut self, effects: Option<&mut EffectLeaves>, time: f64) -> Result<bool> {
         self.last_advance_time = time;
         let [response, damping] = self.spring;
         let [mat_r, mat_d] = if self.matched_bud { [0.28, 1.00] } else { MATERIALIZE_SPRING };
@@ -605,8 +625,10 @@ impl LiveEntry {
             moving |= step(&mut self.tint[i], self.target_tint[i], response, damping, &mut self.cur_tint[i])?;
         }
 
-        if self.effects.advance(time)? {
-            moving = true;
+        if let Some(eff) = effects {
+            if eff.advance(time)? {
+                moving = true;
+            }
         }
         Ok(moving)
     }
@@ -621,8 +643,8 @@ impl LiveEntry {
     }
 
     /// Applies `NativeGlassAppearance` `(1.2, 16, 16, 10)` vapor dispersion for unmatched
-    /// entries, plus `ScalePulse` + `TranslationKick`.
-    fn current_rect(&self) -> Rectangle {
+    /// entries, plus `ScalePulse` + `TranslationKick` from `ItemState`.
+    fn current_rect(&self, effects: Option<&EffectLeaves>) -> Rectangle {
         let mut rect = self.base_rect();
         if !self.matched_bud {
             let sp = self.cur_scale_progress.clamp(0.0, 1.5);
@@ -638,7 +660,11 @@ impl LiveEntry {
                 rect.radii = rect.radii.map(|r| (r * r_scale).max(0.0));
             }
         }
-        self.effects.apply(rect)
+        if let Some(eff) = effects {
+            eff.apply(rect)
+        } else {
+            rect
+        }
     }
 
     fn current_tint(&self) -> Option<[f32; 4]> {
@@ -656,13 +682,16 @@ impl LiveEntry {
     }
 }
 
-/// Authentic `26A434` material and shape matching container.
+/// Authentic `26A434` material and shape matching container backed by a bounded
+/// Copy-on-Write [`CacheArena`] (`SeedValues<EntryState>`, `SeedValues<ItemState>`,
+/// `ResolvedIDs`, and `AnimationRuntime`).
 pub struct GlassContainer {
-    entries: HashMap<u64, LiveEntry>,
+    cache: CacheArena<LiveEntry, EffectLeaves>,
     initialized: bool,
     adaptive_profile: AdaptiveProfile,
     max_match_distance: f64,
     pixel_length: f64,
+    frame_cache: FrameCache,
 }
 
 impl Default for GlassContainer {
@@ -674,7 +703,7 @@ impl Default for GlassContainer {
 impl GlassContainer {
     pub fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            cache: CacheArena::new(),
             initialized: false,
             adaptive_profile: AdaptiveProfile {
                 adaptive_v2_enabled: true,
@@ -682,7 +711,29 @@ impl GlassContainer {
             },
             max_match_distance: DEFAULT_MAX_MATCH_DISTANCE,
             pixel_length: 1.0,
+            frame_cache: FrameCache::new(64 * 1024 * 1024),
         }
+    }
+
+    /// Construct a `GlassContainer` with a custom `SeedValues` entry/item capacity bound.
+    pub fn with_capacity(entry_capacity: usize) -> Self {
+        Self {
+            cache: CacheArena::with_capacity(entry_capacity),
+            ..Self::new()
+        }
+    }
+
+    /// Inspect live `SeedValues<EntryState>`, `SeedValues<ItemState>`, `ResolvedIDs`,
+    /// `AnimationRuntime`, and COW copy statistics.
+    pub fn cache_stats(&self) -> CacheArenaStats {
+        self.cache.stats()
+    }
+
+    /// Scene switch: reset all cached entries, item states, resolved IDs, and cached frame stage.
+    pub fn clear(&mut self) {
+        self.cache.reset_all();
+        self.initialized = false;
+        self.frame_cache = FrameCache::new(64 * 1024 * 1024);
     }
 
     /// Override the backdrop luminance adaptation profile (`26A434` V2 hysteresis, etc.).
@@ -708,309 +759,562 @@ impl GlassContainer {
         Ok(())
     }
 
-    /// Trigger an explicit `26A434` `ScalePulse` on an active entry.
+    /// Trigger an explicit `26A434` `ScalePulse` on an active entry (`ItemState`).
+    /// Runs transactionally so invalid timestamps leave live state untouched.
     pub fn trigger_scale_pulse(&mut self, id: u64, anchor: [f64; 2], time: f64) -> Result<bool> {
-        if let Some(entry) = self.entries.get_mut(&id) {
-            entry.effects.trigger_pulse(anchor, 1.0, time)?;
+        self.cache.with_transaction(|fork| {
+            let Some((stable_id, item_key)) = find_entry_by_id(fork, id) else {
+                return Ok(false);
+            };
+            if let Some(effects) = fork.item_states.get_and_touch_mut(&item_key) {
+                effects.trigger_pulse(anchor, 1.0, time)?;
+            }
+            if let Some(live) = fork.entry_states.get_and_touch_mut(&stable_id) {
+                if !live.animating {
+                    live.animating = true;
+                    fork.animation.animation_was_added();
+                    fork.animation.phase = ResolvedPhase::Animating;
+                }
+            }
             Ok(true)
-        } else {
-            Ok(false)
-        }
+        })
     }
 
-    /// Trigger an explicit `26A434` `TranslationKick` on an active entry.
+    /// Trigger an explicit `26A434` `TranslationKick` on an active entry (`ItemState`).
+    /// Runs transactionally so invalid timestamps leave live state untouched.
     pub fn trigger_translation_kick(&mut self, id: u64, offset: [f64; 2], time: f64) -> Result<bool> {
-        if let Some(entry) = self.entries.get_mut(&id) {
-            entry.effects.trigger_kick(offset, 6.0, time)?;
+        self.cache.with_transaction(|fork| {
+            let Some((stable_id, item_key)) = find_entry_by_id(fork, id) else {
+                return Ok(false);
+            };
+            if let Some(effects) = fork.item_states.get_and_touch_mut(&item_key) {
+                effects.trigger_kick(offset, 6.0, time)?;
+            }
+            if let Some(live) = fork.entry_states.get_and_touch_mut(&stable_id) {
+                if !live.animating {
+                    live.animating = true;
+                    fork.animation.animation_was_added();
+                    fork.animation.phase = ResolvedPhase::Animating;
+                }
+            }
             Ok(true)
-        } else {
-            Ok(false)
-        }
+        })
     }
 
     /// Number of currently live (active + dematerializing) entries.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.cache.entry_states().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.cache.entry_states().is_empty()
     }
 
     /// Submit the desired ordered slice of glass entries at `time` (in seconds).
+    ///
+    /// Executes inside an `Arc`-backed Copy-on-Write [`CacheArena::with_transaction`] fork:
+    /// any validation, duplicate-ID, non-finite timestamp, or `> 256` capacity error drops
+    /// the fork and preserves the previous live container state intact.
     pub fn submit(&mut self, desired: &[GlassEntry], time: f64) -> Result<()> {
-        if !time.is_finite() {
-            return Err("finite submission time required".into());
-        }
-        let mut seen_ids = HashSet::with_capacity(desired.len());
-        for entry in desired {
-            entry.validate()?;
-            if !seen_ids.insert(entry.id) {
-                return Err(format!("duplicate glass entry id {}", entry.id));
-            }
-        }
+        let prev_initialized = self.initialized;
+        let max_match_distance = self.max_match_distance;
+        let pixel_length = self.pixel_length;
 
-        if !self.initialized {
+        self.cache.with_transaction(|fork| {
+            if !time.is_finite() {
+                return Err("finite submission time required".into());
+            }
+            let mut seen_ids = HashSet::with_capacity(desired.len());
+            for entry in desired {
+                entry.validate()?;
+                if !seen_ids.insert(entry.id) {
+                    return Err(format!("duplicate glass entry id {}", entry.id));
+                }
+            }
+
+            let _ = fork.begin_pass();
+            let _ = fork.resolved_ids.begin_generation();
+
+            if !prev_initialized {
+                if desired.len() > fork.entry_states.capacity() {
+                    return Err(format!(
+                        "glass container capacity ({}) exceeded",
+                        fork.entry_states.capacity()
+                    ));
+                }
+                for (idx, entry) in desired.iter().enumerate() {
+                    let aliases = entry.match_id.as_slice();
+                    let stable_id = fork.resolved_ids.allocate_id(entry.id, aliases)?;
+                    let item_key = allocate_item_key(fork, stable_id);
+                    let live = LiveEntry::spawn(entry, item_key, idx, time, false, None)?;
+                    let effects = EffectLeaves::new(time)?;
+                    let _ = fork.entry_states.set_value(stable_id, Some(live))?;
+                    let _ = fork.item_states.set_value(item_key, Some(effects))?;
+                }
+                fork.animation.phase = ResolvedPhase::Idle;
+                return Ok(());
+            }
+
+            // Map currently live external `entry.id -> (stable_id, order_index, match_id)`.
+            let mut current_by_id: HashMap<u64, u64> = HashMap::with_capacity(fork.entry_states.len());
+            let mut departing_candidates: Vec<(usize, u64, u64, Option<u64>)> = Vec::new();
+            for (&stable_id, seeded) in fork.entry_states.iter() {
+                let e = &seeded.value;
+                current_by_id.insert(e.id, stable_id);
+                if !seen_ids.contains(&e.id) {
+                    departing_candidates.push((e.order_index, e.id, stable_id, e.match_id));
+                }
+            }
+            departing_candidates.sort_by_key(|&(order_idx, id, ..)| (order_idx, id));
+
+            // 1. Explicit `match_id` (`glassEffectID`) migration via `ResolvedIDs::migrate_id` (`0x22453c6e8`).
+            let mut target_by_new_match: HashMap<u64, u64> = HashMap::new();
+            for entry in desired {
+                if !current_by_id.contains_key(&entry.id) {
+                    if let Some(mid) = entry.match_id {
+                        target_by_new_match.entry(mid).or_insert(entry.id);
+                    }
+                }
+            }
+
+            let mut inherited_stable_by_target_id: HashMap<u64, u64> = HashMap::new();
+            let mut claimed_matches: HashSet<u64> = HashSet::new();
+            let mut unmatched_departing_stables: Vec<u64> = Vec::new();
+
+            for (_, dep_id, dep_stable_id, dep_match_id) in departing_candidates {
+                if let Some(mid) = dep_match_id {
+                    if let Some(&target_id) = target_by_new_match.get(&mid) {
+                        if claimed_matches.insert(mid) {
+                            let _ = fork.resolved_ids.migrate_id(
+                                dep_id,
+                                &[mid],
+                                target_id,
+                                &[mid],
+                            )?;
+                            inherited_stable_by_target_id.insert(target_id, dep_stable_id);
+                            continue;
+                        }
+                    }
+                }
+                unmatched_departing_stables.push(dep_stable_id);
+            }
+
+            let pure_arriving_count = desired
+                .iter()
+                .filter(|e| {
+                    !current_by_id.contains_key(&e.id)
+                        && !inherited_stable_by_target_id.contains_key(&e.id)
+                })
+                .count();
+            if fork.entry_states.len() + pure_arriving_count > fork.entry_states.capacity() {
+                return Err(format!(
+                    "glass container capacity ({}) exceeded; wait for departing entries to settle",
+                    fork.entry_states.capacity()
+                ));
+            }
+
+            // Snapshot surviving candidates (ordered by previous `order_index`) for `sourceElement`.
+            let mut surviving_with_order: Vec<(usize, (u64, RecipeRole, u64, i32, bool, Rectangle))> =
+                fork.entry_states
+                    .iter()
+                    .filter(|(_, s)| seen_ids.contains(&s.value.id) && !s.value.departing)
+                    .map(|(_, s)| {
+                        let e = &s.value;
+                        let eff = fork.item_states.peek(&e.item_key);
+                        (
+                            e.order_index,
+                            (e.id, e.role, e.group_id, e.z_index, e.allows_matching, e.current_rect(eff)),
+                        )
+                    })
+                    .collect();
+            surviving_with_order.sort_by_key(|&(ord, (id, ..))| (ord, id));
+            let surviving_candidates: Vec<(u64, RecipeRole, u64, i32, bool, Rectangle)> =
+                surviving_with_order.into_iter().map(|(_, row)| row).collect();
+
+            // 2. Retarget surviving / `match_id`-migrated entries and collect newly arriving entries.
+            let mut arriving_specs: Vec<(usize, &GlassEntry)> = Vec::new();
+            let mut active_id_to_stable: HashMap<u64, u64> = HashMap::with_capacity(desired.len());
+
             for (idx, entry) in desired.iter().enumerate() {
-                self.entries.insert(entry.id, LiveEntry::spawn(entry, idx, time, false, None)?);
+                if let Some(&stable_id) = current_by_id.get(&entry.id) {
+                    let prev_match = fork.entry_states.peek(&stable_id).and_then(|e| e.match_id);
+                    if let Some(old_mid) = prev_match {
+                        if entry.match_id != Some(old_mid) {
+                            let _ = fork.resolved_ids.update_id(entry.id, &[old_mid], None)?;
+                        }
+                    }
+                    fork.resolved_ids.update_id(
+                        entry.id,
+                        entry.match_id.as_slice(),
+                        Some(stable_id),
+                    )?;
+                    let (item_key, became_animating) = {
+                        let live = fork.entry_states.get_and_touch_mut(&stable_id).unwrap();
+                        live.retarget(entry, idx);
+                        let start_anim = !live.animating && live.has_target_delta();
+                        if start_anim {
+                            live.animating = true;
+                        }
+                        (live.item_key, start_anim)
+                    };
+                    let _ = fork.item_states.get_and_touch_mut(&item_key);
+                    if became_animating {
+                        fork.animation.animation_was_added();
+                        fork.animation.phase = ResolvedPhase::Animating;
+                    }
+                    active_id_to_stable.insert(entry.id, stable_id);
+                } else if let Some(&stable_id) = inherited_stable_by_target_id.get(&entry.id) {
+                    fork.resolved_ids.update_id(
+                        entry.id,
+                        entry.match_id.as_slice(),
+                        Some(stable_id),
+                    )?;
+                    let (item_key, became_animating) = {
+                        let live = fork.entry_states.get_and_touch_mut(&stable_id).unwrap();
+                        live.retarget(entry, idx);
+                        let start_anim = !live.animating && live.has_target_delta();
+                        if start_anim {
+                            live.animating = true;
+                        }
+                        (live.item_key, start_anim)
+                    };
+                    let _ = fork.item_states.get_and_touch_mut(&item_key);
+                    if became_animating {
+                        fork.animation.animation_was_added();
+                        fork.animation.phase = ResolvedPhase::Animating;
+                    }
+                    active_id_to_stable.insert(entry.id, stable_id);
+                } else {
+                    arriving_specs.push((idx, entry));
+                }
             }
-            self.initialized = true;
-            return Ok(());
-        }
 
-        // 1. Explicit `match_id` (`glassEffectID`) handoff from departing -> arriving entries.
-        let mut handoff_by_match: HashMap<u64, LiveEntry> = HashMap::new();
-        let departing_ids: Vec<u64> = self.entries.keys()
-            .copied()
-            .filter(|id| !seen_ids.contains(id))
-            .collect();
+            let all_desired_rects: Vec<(u64, RecipeRole, u64, Rectangle)> = desired
+                .iter()
+                .filter(|e| e.allows_matching)
+                .map(|e| {
+                    let r = active_id_to_stable
+                        .get(&e.id)
+                        .and_then(|sid| fork.entry_states.peek(sid))
+                        .map_or(e.rect, |live| {
+                            live.current_rect(fork.item_states.peek(&live.item_key))
+                        });
+                    (e.id, e.role, e.group_id, r)
+                })
+                .collect();
 
-        let new_match_ids: HashSet<u64> = desired.iter()
-            .filter(|e| !self.entries.contains_key(&e.id))
-            .filter_map(|e| e.match_id)
-            .collect();
-
-        let mut unmatched_departing = Vec::new();
-        for id in departing_ids {
-            let can_handoff = self.entries.get(&id)
-                .and_then(|e| e.match_id)
-                .is_some_and(|mid| new_match_ids.contains(&mid) && !handoff_by_match.contains_key(&mid));
-            if can_handoff {
-                let live = self.entries.remove(&id).unwrap();
-                handoff_by_match.insert(live.match_id.unwrap(), live);
-            } else {
-                unmatched_departing.push(id);
-            }
-        }
-
-        // Snapshot surviving candidates (ordered by previous order_index) for `sourceElement`.
-        let mut surviving_candidates: Vec<(u64, RecipeRole, u64, i32, bool, Rectangle)> = self.entries
-            .values()
-            .filter(|e| seen_ids.contains(&e.id) && !e.departing)
-            .map(|e| (e.id, e.role, e.group_id, e.z_index, e.allows_matching, e.current_rect()))
-            .collect();
-        surviving_candidates.sort_by_key(|&(id, ..)| self.entries[&id].order_index);
-
-        // 2. Retarget surviving / `match_id`-inherited entries and collect newly arriving entries.
-        let mut arriving_specs: Vec<(usize, &GlassEntry)> = Vec::new();
-        for (idx, entry) in desired.iter().enumerate() {
-            if let Some(live) = self.entries.get_mut(&entry.id) {
-                live.retarget(entry, idx);
-            } else if let Some(mut inherited) = entry.match_id.and_then(|mid| handoff_by_match.remove(&mid)) {
-                inherited.retarget(entry, idx);
-                self.entries.insert(entry.id, inherited);
-            } else {
-                arriving_specs.push((idx, entry));
-            }
-        }
-
-        let all_desired_rects: Vec<(u64, RecipeRole, u64, Rectangle)> = desired.iter()
-            .filter(|e| e.allows_matching)
-            .map(|e| {
-                let r = self.entries.get(&e.id).map_or(e.rect, LiveEntry::current_rect);
-                (e.id, e.role, e.group_id, r)
-            })
-            .collect();
-
-        let mut pulse_triggers: Vec<(u64, [f64; 2], Option<[f64; 2]>)> = Vec::new();
-        for (idx, entry) in arriving_specs {
-            let spatial = if entry.allows_matching && self.max_match_distance > 0.0 {
-                select_source_element(
-                    entry.id,
-                    entry.role,
-                    entry.group_id,
-                    entry.rect,
-                    &surviving_candidates,
-                    &all_desired_rects,
-                    self.max_match_distance,
-                    self.pixel_length,
-                )
-            } else {
-                None
-            };
-            if let Some((m, _)) = spatial {
-                let partner_anchor = [1.0 - m.anchor[0], 1.0 - m.anchor[1]];
-                pulse_triggers.push((m.candidate_id, partner_anchor, m.min_offset));
-            }
-            let spawned = LiveEntry::spawn(entry, idx, time, true, spatial)?;
-            self.entries.insert(entry.id, spawned);
-        }
-
-        // 3. Process departing entries through `sourceElement` (`isRemoval = true`) so departing
-        //    droplets retract smoothly back inside their partner surface!
-        for id in unmatched_departing {
-            let spatial = {
-                let dep = &self.entries[&id];
-                if !dep.departing && dep.allows_matching && self.max_match_distance > 0.0 {
+            let mut pulse_triggers: Vec<(u64, [f64; 2], Option<[f64; 2]>)> = Vec::new();
+            for (idx, entry) in arriving_specs {
+                let spatial = if entry.allows_matching && max_match_distance > 0.0 {
                     select_source_element(
-                        dep.id,
-                        dep.role,
-                        dep.group_id,
-                        dep.current_rect(),
+                        entry.id,
+                        entry.role,
+                        entry.group_id,
+                        entry.rect,
                         &surviving_candidates,
                         &all_desired_rects,
-                        self.max_match_distance,
-                        self.pixel_length,
+                        max_match_distance,
+                        pixel_length,
                     )
                 } else {
                     None
+                };
+                if let Some((m, _)) = spatial {
+                    let partner_anchor = [1.0 - m.anchor[0], 1.0 - m.anchor[1]];
+                    pulse_triggers.push((m.candidate_id, partner_anchor, m.min_offset));
                 }
-            };
-            if let Some((m, _)) = spatial {
-                let partner_anchor = [1.0 - m.anchor[0], 1.0 - m.anchor[1]];
-                let absorb_kick = m.min_offset.map(|[dx, dy]| [-dx, -dy]);
-                pulse_triggers.push((m.candidate_id, partner_anchor, absorb_kick));
+                let stable_id = fork
+                    .resolved_ids
+                    .allocate_id(entry.id, entry.match_id.as_slice())?;
+                let item_key = allocate_item_key(fork, stable_id);
+                let spawned = LiveEntry::spawn(entry, item_key, idx, time, true, spatial)?;
+                let effects = EffectLeaves::new(time)?;
+                let _ = fork.entry_states.set_value(stable_id, Some(spawned))?;
+                let _ = fork.item_states.set_value(item_key, Some(effects))?;
+                fork.animation.animation_was_added();
+                fork.animation.phase = ResolvedPhase::Animating;
+                active_id_to_stable.insert(entry.id, stable_id);
             }
-            if let Some(live) = self.entries.get_mut(&id) {
-                live.mark_departing(spatial, time)?;
-            }
-        }
 
-        for (_, mut leftover) in handoff_by_match {
-            leftover.mark_departing(None, time)?;
-            self.entries.insert(leftover.id, leftover);
-        }
-
-        for (partner_id, anchor, kick) in pulse_triggers {
-            if let Some(partner) = self.entries.get_mut(&partner_id) {
-                partner.effects.trigger_pulse(anchor, 0.35, time)?;
-                if let Some(off) = kick {
-                    partner.effects.trigger_kick(off, 4.0, time)?;
+            // 3. Process departing entries through `sourceElement` (`isRemoval = true`) so departing
+            //    droplets retract smoothly back inside their partner surface!
+            //    Note: departing entries refresh `entry_states` and `item_states` while fading,
+            //    whereas their `ResolvedIDs` mappings remain at the previous generation so
+            //    `ResolvedIDs.collect()` (`0x224eb032c`) sweeps them once settled!
+            for dep_stable_id in unmatched_departing_stables {
+                let spatial = {
+                    let dep = fork.entry_states.peek(&dep_stable_id).unwrap();
+                    let eff = fork.item_states.peek(&dep.item_key);
+                    if !dep.departing && dep.allows_matching && max_match_distance > 0.0 {
+                        select_source_element(
+                            dep.id,
+                            dep.role,
+                            dep.group_id,
+                            dep.current_rect(eff),
+                            &surviving_candidates,
+                            &all_desired_rects,
+                            max_match_distance,
+                            pixel_length,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                if let Some((m, _)) = spatial {
+                    let partner_anchor = [1.0 - m.anchor[0], 1.0 - m.anchor[1]];
+                    let absorb_kick = m.min_offset.map(|[dx, dy]| [-dx, -dy]);
+                    pulse_triggers.push((m.candidate_id, partner_anchor, absorb_kick));
+                }
+                let (item_key, became_animating) = {
+                    let live = fork.entry_states.get_and_touch_mut(&dep_stable_id).unwrap();
+                    live.mark_departing(spatial, time)?;
+                    let start_anim = !live.animating;
+                    live.animating = true;
+                    (live.item_key, start_anim)
+                };
+                let _ = fork.item_states.get_and_touch_mut(&item_key);
+                if became_animating {
+                    fork.animation.animation_was_added();
+                    fork.animation.phase = ResolvedPhase::Animating;
                 }
             }
-        }
 
+            for (partner_id, anchor, kick) in pulse_triggers {
+                if let Some(&partner_stable) = active_id_to_stable.get(&partner_id) {
+                    let (item_key, start_anim) = {
+                        let partner = fork.entry_states.get_and_touch_mut(&partner_stable).unwrap();
+                        let start = !partner.animating;
+                        partner.animating = true;
+                        (partner.item_key, start)
+                    };
+                    if let Some(eff) = fork.item_states.get_and_touch_mut(&item_key) {
+                        eff.trigger_pulse(anchor, 0.35, time)?;
+                        if let Some(off) = kick {
+                            eff.trigger_kick(off, 4.0, time)?;
+                        }
+                    }
+                    if start_anim {
+                        fork.animation.animation_was_added();
+                        fork.animation.phase = ResolvedPhase::Animating;
+                    }
+                }
+            }
+
+            // Sweep any unreferenced EntryState / ItemState slots and keep ResolvedIDs bounded
+            // even during continuous non-stop animation churn without an idle pause (`C20`).
+            let _ = fork.entry_states.collect();
+            let _ = fork.item_states.collect();
+            if fork.resolved_ids.len() > fork.entry_states.capacity().saturating_mul(2) {
+                let _ = fork.resolved_ids.collect();
+            }
+
+            Ok(())
+        })?;
+
+        self.initialized = true;
         Ok(())
     }
 
     /// Advance all geometry, appearance, pulse, and kick springs to `time`.
+    ///
+    /// Runs inside [`CacheArena::with_transaction`] so an invalid or non-monotonic timestamp
+    /// rolls back every spring in the container atomically. When the final active animation
+    /// settles (`animationWasRemoved` `0x224995aa8` -> `animation_count == 0`), runs the exact
+    /// `26A434` `animatingUpdate` idle sweep (`resetAnimatedState` -> `entryStates.collect` ->
+    /// `itemStates.collect` -> `resolvedIDs.collect`).
     pub fn advance(&mut self, time: f64) -> Result<bool> {
-        let mut any_moving = false;
-        let mut remove_ids = Vec::new();
-        for (&id, entry) in &mut self.entries {
-            let moving = entry.advance(time)?;
-            if moving {
-                any_moving = true;
-            } else if entry.departing && entry.cur_opacity <= 0.005 {
-                remove_ids.push(id);
+        self.cache.with_transaction(|fork| {
+            let stable_ids: Vec<u64> = fork.entry_states.iter().map(|(&sid, _)| sid).collect();
+            let mut any_moving = false;
+            let mut retired_entries = Vec::new();
+            let mut retired_items = Vec::new();
+
+            for sid in stable_ids {
+                let item_key = fork.entry_states.peek(&sid).unwrap().item_key;
+                let mut eff_copy = fork.item_states.peek(&item_key).copied();
+                let (moving, was_animating, should_retire) = {
+                    let entry = fork.entry_states.get_and_touch_mut(&sid).unwrap();
+                    let moving = entry.advance(eff_copy.as_mut(), time)?;
+                    let was_anim = entry.animating;
+                    entry.animating = moving;
+                    let retire = !moving && entry.departing && entry.cur_opacity <= 0.005;
+                    (moving, was_anim, retire)
+                };
+                if let Some(updated_eff) = eff_copy {
+                    if let Some(slot) = fork.item_states.get_and_touch_mut(&item_key) {
+                        *slot = updated_eff;
+                    }
+                }
+                if moving && !was_animating {
+                    fork.animation.animation_was_added();
+                    fork.animation.phase = ResolvedPhase::Animating;
+                } else if !moving && was_animating {
+                    let _ = fork.animation.animation_was_removed();
+                }
+
+                if moving {
+                    any_moving = true;
+                } else if should_retire {
+                    retired_entries.push(sid);
+                    retired_items.push(item_key);
+                }
             }
-        }
-        for id in remove_ids {
-            self.entries.remove(&id);
-        }
-        Ok(any_moving)
+
+            if !any_moving {
+                fork.animation.animation_count = 0;
+                let _ = fork.settle_and_collect(&retired_entries, &retired_items);
+            } else {
+                for sid in retired_entries {
+                    let _ = fork.entry_states.remove(&sid);
+                }
+                for ik in retired_items {
+                    let _ = fork.item_states.remove(&ik);
+                }
+            }
+
+            Ok(any_moving)
+        })
     }
 
     /// Resolve `26A434` backdrop luminance adaptation, conditional Z-sort (`0x185deb67c`),
     /// and contiguous `DisplayMaterial` chunking (`0x185ded578`).
+    ///
+    /// Executes transactionally so any measurement or recipe error leaves cached
+    /// `BackdropState` hysteresis values unchanged.
     pub fn resolve(&mut self, source: &Frame) -> Result<Vec<ResolvedGroup>> {
         let viewport = source.viewport();
-        self.pixel_length = 1.0 / f64::from(viewport.scale().factor());
+        let new_pixel_length = 1.0 / f64::from(viewport.scale().factor());
+        let adaptive_profile = self.adaptive_profile;
 
-        let mut ids: Vec<u64> = self.entries.keys().copied().collect();
-        ids.sort_by_key(|id| {
-            let e = &self.entries[id];
-            (e.order_index, e.id)
-        });
+        let groups = self.cache.with_transaction(|fork| {
+            let mut ordered_stables: Vec<(usize, u64, u64)> = fork
+                .entry_states
+                .iter()
+                .map(|(&sid, s)| (s.value.order_index, s.value.id, sid))
+                .collect();
+            ordered_stables.sort_by_key(|&(ord, id, _)| (ord, id));
 
-        struct Candidate {
-            resolved: ResolvedEntry,
-            order_index: usize,
-        }
-
-        let mut items = Vec::with_capacity(ids.len());
-        for id in ids {
-            let entry = self.entries.get_mut(&id).unwrap();
-            let opacity = (entry.cur_opacity as f32).clamp(0.0, 1.0);
-            if opacity <= 0.002 {
-                continue;
+            struct Candidate {
+                resolved: ResolvedEntry,
+                order_index: usize,
             }
-            let rect = entry.current_rect();
-            let diffusion = (entry.cur_diffusion as f32).clamp(0.0, 1.0);
-            let tint = entry.current_tint();
-            let dims = dimensions_for_rect(rect);
 
-            let can_adapt = entry.adaptive
-                && matches!(entry.role, RecipeRole::Regular | RecipeRole::Clear | RecipeRole::Dock);
-            let selection = if can_adapt {
-                let probe_recipe = SdrRecipe {
-                    role: entry.role,
-                    appearance: entry.appearance,
-                    dimensions: dims,
-                    diffusion,
-                    tint: None,
-                    style: BackgroundStyle::default(),
-                };
-                let obs = observation_rect(viewport, rect);
-                let sel = entry.backdrop.update(&probe_recipe, self.adaptive_profile, 0, source, obs)?;
-                let desired_dark = if matches!(sel.appearance, Appearance::Dark) { 1.0 } else { 0.0 };
-                entry.target_dark_mix = desired_dark;
-                if let Some(luma) = sel.luminance {
-                    entry.target_luma = Some(f64::from(luma));
-                    if entry.luma_spring.is_none() {
-                        entry.luma_spring = Some(Spring::new(f64::from(luma), entry.last_advance_time)?);
-                        entry.cur_luma = Some(luma);
+            let mut items = Vec::with_capacity(ordered_stables.len());
+            for (_, _, sid) in ordered_stables {
+                let item_key = fork.entry_states.peek(&sid).unwrap().item_key;
+                let eff = fork.item_states.peek(&item_key).copied();
+                let entry = fork.entry_states.get_and_touch_mut(&sid).unwrap();
+                let opacity = (entry.cur_opacity as f32).clamp(0.0, 1.0);
+                if opacity <= 0.002 {
+                    continue;
+                }
+                let rect = entry.current_rect(eff.as_ref());
+                let diffusion = (entry.cur_diffusion as f32).clamp(0.0, 1.0);
+                let tint = entry.current_tint();
+                let dims = dimensions_for_rect(rect);
+
+                let can_adapt = entry.adaptive
+                    && matches!(
+                        entry.role,
+                        RecipeRole::Regular | RecipeRole::Clear | RecipeRole::Dock
+                    );
+                let selection = if can_adapt {
+                    let probe_recipe = SdrRecipe {
+                        role: entry.role,
+                        appearance: entry.appearance,
+                        dimensions: dims,
+                        diffusion,
+                        tint: None,
+                        style: BackgroundStyle::default(),
+                    };
+                    let obs = observation_rect(viewport, rect);
+                    let sel = entry
+                        .backdrop
+                        .update(&probe_recipe, adaptive_profile, 0, source, obs)?;
+                    let desired_dark = if matches!(sel.appearance, Appearance::Dark) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    if (entry.target_dark_mix - desired_dark).abs() > 1.0e-5 && !entry.animating {
+                        entry.animating = true;
+                        fork.animation.animation_was_added();
+                        fork.animation.phase = ResolvedPhase::Animating;
                     }
+                    entry.target_dark_mix = desired_dark;
+                    if let Some(luma) = sel.luminance {
+                        entry.target_luma = Some(f64::from(luma));
+                        if entry.luma_spring.is_none() {
+                            entry.luma_spring =
+                                Some(Spring::new(f64::from(luma), entry.last_advance_time)?);
+                            entry.cur_luma = Some(luma);
+                        }
+                    } else {
+                        entry.target_luma = None;
+                        entry.luma_spring = None;
+                        entry.cur_luma = None;
+                    }
+                    if !entry.backdrop_initialized {
+                        entry.cur_dark_mix = desired_dark;
+                        entry.dark_mix = Spring::new(desired_dark, entry.last_advance_time)?;
+                        entry.backdrop_initialized = true;
+                    }
+                    sel
                 } else {
-                    entry.target_luma = None;
-                    entry.luma_spring = None;
-                    entry.cur_luma = None;
-                }
-                if !entry.backdrop_initialized {
-                    entry.cur_dark_mix = desired_dark;
-                    entry.dark_mix = Spring::new(desired_dark, entry.last_advance_time)?;
-                    entry.backdrop_initialized = true;
-                }
-                sel
-            } else {
-                Selection { active: false, appearance: entry.appearance, luminance: None }
-            };
+                    Selection {
+                        active: false,
+                        appearance: entry.appearance,
+                        luminance: None,
+                    }
+                };
 
-            let dark_mix = (entry.cur_dark_mix as f32).clamp(0.0, 1.0);
-            let effective_appearance = if dark_mix >= 0.5 {
-                Appearance::Dark
-            } else {
-                Appearance::Light
-            };
-            let smoothed_selection = Selection {
-                active: selection.active,
-                appearance: effective_appearance,
-                luminance: entry.cur_luma.or(selection.luminance),
-            };
-
-            items.push(Candidate {
-                resolved: ResolvedEntry {
-                    id: entry.id,
-                    match_id: entry.match_id,
-                    matched_partner_id: entry.matched_partner_id,
-                    group_id: entry.group_id,
-                    z_index: entry.z_index,
-                    rect,
-                    role: entry.role,
-                    configured_appearance: entry.appearance,
+                let dark_mix = (entry.cur_dark_mix as f32).clamp(0.0, 1.0);
+                let effective_appearance = if dark_mix >= 0.5 {
+                    Appearance::Dark
+                } else {
+                    Appearance::Light
+                };
+                let smoothed_selection = Selection {
+                    active: selection.active,
                     appearance: effective_appearance,
-                    dark_mix,
-                    selection: smoothed_selection,
-                    diffusion,
-                    tint,
-                    opacity,
-                    smoothness: entry.smoothness,
-                },
-                order_index: entry.order_index,
-            });
-        }
+                    luminance: entry.cur_luma.or(selection.luminance),
+                };
 
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
+                items.push(Candidate {
+                    resolved: ResolvedEntry {
+                        id: entry.id,
+                        match_id: entry.match_id,
+                        matched_partner_id: entry.matched_partner_id,
+                        group_id: entry.group_id,
+                        z_index: entry.z_index,
+                        rect,
+                        role: entry.role,
+                        configured_appearance: entry.appearance,
+                        appearance: effective_appearance,
+                        dark_mix,
+                        selection: smoothed_selection,
+                        diffusion,
+                        tint,
+                        opacity,
+                        smoothness: entry.smoothness,
+                    },
+                    order_index: entry.order_index,
+                });
+            }
 
-        // `26A434` AppKit conditional Z-sort (`0x185deb67c`):
-        // Skip sorting when all entries share one `DisplayMaterial` identity; otherwise
-        // run stable Z-sort and split into contiguous chunks (`0x185ded578`).
-        let all_same_identity = items.windows(2).all(|w| same_material_identity(&w[0].resolved, &w[1].resolved));
-        if !all_same_identity {
-            items.sort_by_key(|c| (c.resolved.z_index, c.order_index, c.resolved.id));
-        }
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            // `26A434` AppKit conditional Z-sort (`0x185deb67c`):
+            // Skip sorting when all entries share one `DisplayMaterial` identity; otherwise
+            // run stable Z-sort and split into contiguous chunks (`0x185ded578`).
+            let all_same_identity = items
+                .windows(2)
+                .all(|w| same_material_identity(&w[0].resolved, &w[1].resolved));
+            if !all_same_identity {
+                items.sort_by_key(|c| (c.resolved.z_index, c.order_index, c.resolved.id));
+            }
 
         let mut chunks: Vec<Vec<ResolvedEntry>> = Vec::new();
         for cand in items {
@@ -1139,11 +1443,16 @@ impl GlassContainer {
             });
         }
 
-        Ok(out)
+            Ok(out)
+        })?;
+
+        self.pixel_length = new_pixel_length;
+        Ok(groups)
     }
 
     /// Advance springs to `time`, resolve adapted materials and contiguous `DisplayMaterial`
-    /// groups, and composite onto a new `Frame`.
+    /// groups, and composite onto a `Frame`. Unchanged settled frames hit `FrameCache` with
+    /// zero GPU draws, and `Renderer::collect(false)` sweeps expired pooled GPU surfaces.
     pub fn render(
         &mut self,
         renderer: &mut Renderer,
@@ -1152,6 +1461,10 @@ impl GlassContainer {
     ) -> Result<Frame> {
         self.advance(time)?;
         let groups = self.resolve(source)?;
+        if groups.is_empty() {
+            renderer.collect(false)?;
+            return Ok(source.clone());
+        }
         let viewport = source.viewport();
         let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
@@ -1177,10 +1490,36 @@ impl GlassContainer {
             });
         }
 
-        let mut out = Frame::new(viewport, source.pixels().to_vec())?;
-        out.render_groups(renderer, Backdrop::Current, &scene_groups)?;
+        let stage = [FrameStage::Glass {
+            backdrop: Backdrop::Current,
+            groups: &scene_groups,
+        }];
+        let out = self.frame_cache.render(renderer, source, &stage)?;
+        renderer.collect(false)?;
         Ok(out)
     }
+}
+
+fn allocate_item_key(fork: &CacheFork<LiveEntry, EffectLeaves>, stable_id: u64) -> u32 {
+    let mut k = stable_id as u32;
+    while fork.item_states.peek(&k).is_some() {
+        k = k.wrapping_add(1);
+    }
+    k
+}
+
+fn find_entry_by_id(
+    fork: &CacheFork<LiveEntry, EffectLeaves>,
+    id: u64,
+) -> Option<(u64, u32)> {
+    fork.entry_states
+        .iter()
+        .find_map(|(&sid, s)| (s.value.id == id && !s.value.departing).then_some((sid, s.value.item_key)))
+        .or_else(|| {
+            fork.entry_states
+                .iter()
+                .find_map(|(&sid, s)| (s.value.id == id).then_some((sid, s.value.item_key)))
+        })
 }
 
 /// Places `own` tucked smoothly inside `partner`'s facing rim (`matchedGeometry` source frame)

@@ -1,6 +1,6 @@
 # Liquid Glass Renderer
 
-An independent offscreen renderer for Linux with a Rust library, a Python package, and shared GLSL shaders. The host application supplies backdrop pixels, layers, and material parameters. The renderer refracts and filters the backdrop through the glass shapes and returns a composited image.
+An independent offscreen renderer for Linux with a Rust library and standalone GLSL shaders. The host application supplies backdrop pixels, layers, and material parameters. The renderer refracts and filters the backdrop through the glass shapes and returns a composited image.
 
 The renderer was built by reverse-engineering a macOS system image and uses the original material and animation values recovered for the rendering paths that have been verified.
 
@@ -50,14 +50,12 @@ You do not need to read any reverse-engineering internals to build with this ren
 
 1. **Rust applications & creative tools (e.g. an Icon Composer):**
    Use the `liquid_glass_core` crate (`Renderer`, `Frame`, `SdrRecipe`, `RecipeRole::AppIcons`, `LiveScene`, `matching::GlassContainer`) to composite real-time Liquid Glass layers over your own canvas or render directly to RGBA buffers for PNG export.
-2. **Python scripts & prototypes:**
-   Use the `liquid_glass` package (`SceneRenderer`, `Element`, `Material`) for offscreen image and animation rendering with NumPy arrays.
-3. **Shared GLSL shaders:**
+2. **Standalone GLSL shaders:**
    The `shaders/` directory contains the standalone GLSL 450 passes (including `siri-effect.frag` for the 26B123 chromatic light wave and fluid thinking dots) for integration into any OpenGL/Vulkan/wgpu host.
 
 ## Installation and quick start
 
-You need Linux, EGL, and an OpenGL 4.5 driver. Mesa's llvmpipe software renderer also works. For Rust, install a linker and the EGL and GL development libraries, such as `libegl-dev` and `libgl-dev` on Debian or Ubuntu. The Rust build was tested with Rust 1.99. The Python package requires Python 3.10+, NumPy, and Pillow.
+You need Linux, EGL, and an OpenGL 4.5 driver. Mesa's llvmpipe software renderer also works. Install a linker and the EGL and GL development libraries, such as `libegl-dev` and `libgl-dev` on Debian or Ubuntu. The build was tested with Rust 1.99.
 
 ### Rust
 
@@ -69,16 +67,9 @@ cargo run --release --manifest-path rust/glass-core/Cargo.toml --example pass --
 
 The example renders two overlapping glass shapes and updates part of the backdrop. Use `Renderer`, `Frame`, `SdrRecipe`, and `LiveScene` from the `liquid_glass_core` crate to integrate the renderer into your application.
 
-### Python
+## Shader development
 
-```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install .
-python -m liquid_glass --output out/python-glass.png
-```
-
-Build custom scenes with `SceneRenderer`, `Element`, and `Material`. The Python package takes explicit material values. Images are arrays of shape `(height, width, 4)`. The compositor defaults to linear, premultiplied RGBA.
+After editing the inline SDF helper or the base material passes, run `python3 shaders/build_inline_sdf.py` to regenerate the inline SDF passes and `sdf-probe.frag`. Cargo builds with the checked-in shader files.
 
 ## Feature checklist
 
@@ -96,4 +87,4 @@ Build custom scenes with `SceneRenderer`, `Element`, and `Material`. The Python 
 - [x] Automatic material and shape matching (`matching::GlassContainer`: cross-ID `match_id` spring morphing, automatic `sdfUnion` grouping, backdrop luminance adaptation, and zero-draw `FrameCache` idle short-circuiting)
 - [ ] Full visual parity with Apple's native output across graphics drivers
 
-The repository includes runnable renderers and synthetic examples.
+The repository includes runnable Rust examples.
